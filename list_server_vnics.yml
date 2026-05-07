@@ -1,0 +1,122 @@
+---
+# =============================================================================
+# Playbook: list_server_vnics.yml
+#
+# Prompts for a server name, enumerates all vNICs on that server, and prints
+# each vNIC name with its MAC address. Exits cleanly if the server has no
+# vNICs.
+#
+# Authentication – set the following environment variables before running:
+#   export INTERSIGHT_API_KEY_ID="<your-key-id>"
+#   export INTERSIGHT_API_PRIVATE_KEY="<path-to-your-pem-key-file>"
+#
+# Usage:
+#   ansible-playbook -i inventory list_server_vnics.yml
+# =============================================================================
+
+- name: List all vNIC names and MAC addresses on a Cisco Intersight server
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    api_key_id: "{{ lookup('env', 'INTERSIGHT_API_KEY_ID') }}"
+    api_private_key: "{{ lookup('env', 'INTERSIGHT_API_PRIVATE_KEY') }}"
+    api_uri: "https://intersight.com/api/v1"
+    validate_certs: true
+
+  vars_prompt:
+    - name: server_name
+      prompt: "Enter the Intersight server name (exact match)"
+      private: false
+
+  tasks:
+
+    # -------------------------------------------------------------------------
+    # 1. Resolve the server Moid by name
+    # -------------------------------------------------------------------------
+    - name: Look up server by name
+      cisco.intersight.intersight_rest_api:
+        api_key_id: "{{ api_key_id }}"
+        api_private_key: "{{ api_private_key }}"
+        api_uri: "{{ api_uri }}"
+        validate_certs: "{{ validate_certs }}"
+        resource_path: /compute/PhysicalSummaries
+        query_params:
+          $filter: "Name eq '{{ server_name }}'"
+        return_list: true
+      register: server_lookup
+
+    - name: Fail if server not found
+      ansible.builtin.fail:
+        msg: >-
+          Server '{{ server_name }}' was not found in Intersight.
+          Verify the name and try again.
+      when: (server_lookup.api_response | default([])) | length == 0
+
+    - name: Warn if multiple servers matched the name
+      ansible.builtin.debug:
+        msg: >-
+          WARNING: {{ server_lookup.api_response | length }} servers matched
+          '{{ server_name }}'. Using the first result
+          (Moid: {{ server_lookup.api_response[0].Moid }}).
+      when: server_lookup.api_response | length > 1
+
+    - name: Store server Moid
+      ansible.builtin.set_fact:
+        server_moid: "{{ server_lookup.api_response[0].Moid }}"
+
+    - name: Display resolved server
+      ansible.builtin.debug:
+        msg: "Resolved server '{{ server_name }}' → Moid: {{ server_moid }}"
+
+    # -------------------------------------------------------------------------
+    # 2. Enumerate vNICs (adapter.HostEthInterfaces) on the server
+    # -------------------------------------------------------------------------
+    - name: Enumerate vNICs on server
+      cisco.intersight.intersight_rest_api:
+        api_key_id: "{{ api_key_id }}"
+        api_private_key: "{{ api_private_key }}"
+        api_uri: "{{ api_uri }}"
+        validate_certs: "{{ validate_certs }}"
+        resource_path: /adapter/HostEthInterfaces
+        query_params:
+          $filter: "Ancestors.Moid eq '{{ server_moid }}'"
+          $orderby: "Name asc"
+        return_list: true
+      register: vnic_lookup
+
+    # -------------------------------------------------------------------------
+    # 3. Clean exit if no vNICs exist
+    # -------------------------------------------------------------------------
+    - name: No vNICs found – notify and exit cleanly
+      when: (vnic_lookup.api_response | default([])) | length == 0
+      block:
+        - name: Inform user that no vNICs exist on this server
+          ansible.builtin.debug:
+            msg: >-
+              No vNICs (Ethernet host interfaces) found on server
+              '{{ server_name }}'. Nothing to do – exiting cleanly.
+        - name: End play cleanly
+          ansible.builtin.meta: end_play
+
+    - name: Display discovered vNIC count
+      ansible.builtin.debug:
+        msg: >-
+          Found {{ vnic_lookup.api_response | length }} vNIC(s) on
+          '{{ server_name }}'.
+
+    - name: Print vNIC names and MAC addresses
+      ansible.builtin.debug:
+        msg: >-
+          vNIC={{ item.Name | default('UNKNOWN') }}
+          MAC={{ item.MacAddress | default('UNKNOWN') }}
+      loop: "{{ vnic_lookup.api_response }}"
+      loop_control:
+        label: "{{ item.Name | default(item.Moid) }}"
+
+    - name: Completion message
+      ansible.builtin.debug:
+        msg: >-
+          Finished listing vNIC names and MAC addresses for
+          '{{ server_name }}'.
